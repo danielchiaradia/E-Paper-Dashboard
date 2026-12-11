@@ -12,15 +12,17 @@ ESP32 firmware for a LilyGo T5 4.7" e-paper display (960x540, 4-bit grayscale; b
 
 ## Build / flash
 
-PlatformIO, single environment `esp32dev` (Arduino framework, PSRAM, `huge_app.csv` partitions because the fonts and icons don't fit the default 1.3 MB app partition).
+PlatformIO, Arduino framework, PSRAM, `huge_app.csv` partitions (the fonts and icons don't fit the default 1.3 MB app partition). Two environments:
+- **`t5-core2`** (default): espressif32@^6.10 (Arduino core 2.0.17 / ESP-IDF 4.4) with LilyGo-EPD47 1.1.0, **pinned to commit `05491f9`**, because `display.h` works around quirks of that revision (see below).
+- `esp32dev` (legacy): espressif32@3.5.0 (Arduino core 1.0.6) with the old LilyGoEPD47 0.1.0 checkout (`sha.1aebee7`, unpinned git URL) in `.pio/libdeps/esp32dev`. Newer platforms fail inside that old library (`libjpeg.c`, missing `esp_adc_cal.h`), and the current library doesn't build on 3.5.0. The `multi-page-energy` branch is the stable state on this env.
 
 ```
-pio run                      # build
+pio run                      # build (t5-core2)
 pio run -t upload            # flash (921600 baud)
 pio device monitor           # serial at 115200, with esp32_exception_decoder
 ```
 
-Toolchain: the platform is pinned to **espressif32@3.5.0** (Arduino core 1.0.6), because newer platforms fail inside the LilyGo library (`libjpeg.c`) and lack `esp_adc_cal.h`. The library's git URL is still unpinned. The working checkout in `.pio/libdeps/esp32dev` is LilyGoEPD47 0.1.0 (`sha.1aebee7`), and a fresh clone of the current library does not build with this platform.
+Debug/timing build: `PLATFORMIO_BUILD_FLAGS="-DDEBUG_LOG -DDEBUG_SLEEP_SECS=20" pio run -t upload`. This enables the Logger (timing lines: `Setup at`, `Indicator shown at`, `Wifi connect took`, `Fetch took`, `Draw took`, `Awake for`) and wakes every 20 s. Flash a normal build afterwards. Without a full rebuild, changed flags may not take effect everywhere.
 
 There are no tests or linters (`test/` holds only the PlatformIO placeholder README). `src_dir = .` in `platformio.ini`, so the project root is the source root.
 
@@ -32,7 +34,7 @@ There are no tests or linters (`test/` holds only the PlatformIO placeholder REA
 - The font/icon headers define `const` arrays, so a second `.cpp` including them would duplicate them in flash.
 - `include/Logger.h` defines the global `Logger`, so a second `.cpp` would fail to link.
 
-- `display.h`: framebuffer (PSRAM), `beginFrame()`/`flushFrame()`, status bar with battery and page dots, text helpers, `drawMessage()` for full-screen errors.
+- `display.h`: framebuffer (PSRAM), `beginFrame()`/`flushFrame()`, status bar with battery and page dots, text helpers, `drawLoadingIndicator()`, `drawMessage()` for full-screen errors.
 - `page_*.h`: each page exposes `render<Name>Page(JsonDocument&)` and draws only below the status bar.
 - `main.cpp`: the `pages[]` table (`{title, urlSuffix, render}`). Adding a page = a new header + one table entry + a backend route.
 
@@ -40,11 +42,27 @@ There are no tests or linters (`test/` holds only the PlatformIO placeholder REA
 
 1. Wake cause EXT1 (button) → `currentPage = (currentPage + 1) % PAGE_COUNT`. A timer wake re-renders the same page. State lives in `RTC_DATA_ATTR` variables (page, failure count, WiFi channel/BSSID, low-battery flag), which a power-on reset clears.
 2. Read the battery **before WiFi**: `epd_poweron()` powers the divider on GPIO36. Below 3.3 V (and above 2.5 V, so USB without a battery is ignored), the device draws "Akku leer" once and sleeps with button wake only.
-3. Switch to 80 MHz, connect WiFi (static IP `192.168.178.56`, reusing the cached channel/BSSID), then GET `DASHBOARD_URL + page.urlSuffix` into a 64 KB `DynamicJsonDocument` (ArduinoJson 6).
-4. Radio off, switch back to **240 MHz**, render and flush. The EPD driver's `busy_delay` timings count CPU cycles calibrated for 240 MHz, so never draw at 80 MHz.
-5. Sleep for the response's `sleep` seconds (clamped to 60 s–12 h; 600 s if missing), with ext1 wake on GPIO35. The firmware first waits for the button to be released, because a held button would wake it again immediately.
+3. `startWifi()` starts the connection without blocking: static IP `192.168.178.56`, cached channel/BSSID. If the driver's stored config already matches, it calls `esp_wifi_connect()` directly instead of `WiFi.begin()`.
+4. On a button wake only, `drawLoadingIndicator()` draws a black pill "> <page title>" into the empty status-bar area while WiFi connects on core 0. It appears about 1 s after the press, takes about 0.37 s, and doesn't delay WiFi.
+5. `finishWifi()` waits for the connection, then GET `DASHBOARD_URL + page.urlSuffix` into a 64 KB `DynamicJsonDocument` (ArduinoJson 6).
+6. Radio off, render and flush. Everything runs at **240 MHz** (`CPU_MHZ_NETWORK`/`CPU_MHZ_DISPLAY`):
+   - The EPD driver's `busy_delay` timings count CPU cycles calibrated for 240 MHz, so never draw at 80 MHz.
+   - Core 2.x re-derives the WPA key (PMK) on every wake, which is CPU-bound: about 1.45 s at 240 MHz vs about 4 s at 80 MHz.
+   - Setting a precomputed hex PSK is rejected on core 2.x.
+
+   A typical button wake: boot 0.49 s, WiFi about 1.5 s, fetch 0.1–0.6 s, draw 1.6 s; about 3.8 s awake in total.
+7. Sleep for the response's `sleep` seconds (clamped to 60 s–12 h; 600 s if missing), with ext1 wake on GPIO35. The firmware first waits for the button to be released, because a held button would wake it again immediately.
+
+A button press while awake is caught by a GPIO interrupt (`pressedWhileAwake`). The device then sleeps 1 s, and the next wake counts as a button wake (`pendingPageAdvance`).
 
 On a WiFi, HTTP or JSON failure, the error screen is drawn only on the first failure or on a button wake. The retry interval doubles from 600 s up to 1 h. The fonts only contain ASCII plus `°`, so on-screen text must avoid umlauts.
+
+`flushFrame()` clears the panel once (`epd_clear_area_cycles(..., 1, 50)`) and then draws `DRAW_PASSES` grayscale passes (default 1, about 1.6 s; 2 gives more contrast and takes about 1.2 s longer).
+
+Quirks of the pinned library's 1-bit path (`epd_draw_frame_1bit`), which `drawLoadingIndicator()` works around:
+- Its row-skip state is never reset, so rows skipped *after* the area replay stale data, which turned the whole screen black. The indicator therefore uses a full-height area with all-zero (no-op) rows outside the pill.
+- It swaps each pair of 8-pixel bytes on output, which the 4-bit path no longer does. The indicator pre-swaps with `byte ^ 1`, so the pill's x and width must be multiples of 16.
+- Bit set = darken, and the LSB is the leftmost pixel. The `mode` argument is ignored.
 
 Drawing uses the LilyGo-EPD47 `epd_driver.h` API (`writeln`, `get_text_bounds`, `epd_fill_rect`, `epd_copy_to_framebuffer`, …). Colors are 0–255 gray, quantized to 4 bits; `0` is black and `0xFF` is white. `Logger` (`include/Logger.h`) is **disabled by default**; call `Logger.setEnable(true)` to see serial logs. It has its own small formatter (`%s %d %i %c %f %l %t %T`). Most of `include/Defines.h` is left over from another project and unused.
 

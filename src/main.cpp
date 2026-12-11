@@ -165,7 +165,9 @@ void failAndSleep(const char *message, bool buttonWake)
     goToSleep(backoff);
 }
 
-bool connectToWifi()
+// Starts connecting and returns immediately: the connect runs in the WiFi driver task on
+// core 0, so the caller can draw the loading indicator meanwhile. Call finishWifi() next.
+void startWifi()
 {
     WiFi.hostname(HOSTNAME);
     WiFi.mode(WIFI_STA);
@@ -194,7 +196,11 @@ bool connectToWifi()
         Logger.log("Connect with channel %i", channel);
         WiFi.begin(WIFI_SSID, WIFI_PASSWD, channel, bssid);
     }
+}
 
+// Waits for the connect started by startWifi(), with a plain retry if the AP moved channel.
+bool finishWifi()
+{
     if (WiFi.waitForConnectResult() != WL_CONNECTED)
     {
         Logger.log("Could not connect to WiFi. Channel changed?");
@@ -297,10 +303,20 @@ void setup()
     }
     lowBatteryShown = false;
 
-    setCpuFrequencyMhz(CPU_MHZ_NETWORK);
-
     long wifiStart = millis();
-    if (!connectToWifi())
+    startWifi();
+
+    // Visual feedback for a button press, drawn while WiFi connects in the background.
+    // Still at 240 MHz here, which the EPD timings need. Timer wakes skip it to save energy.
+    if (buttonWake)
+    {
+        long indicatorStart = millis();
+        drawLoadingIndicator(page.title);
+        Logger.log("Indicator shown at %l ms, took %i ms", (long)millis(), (int)(millis() - indicatorStart));
+    }
+
+    setCpuFrequencyMhz(CPU_MHZ_NETWORK);
+    if (!finishWifi())
     {
         failAndSleep("Keine WLAN-Verbindung", buttonWake);
     }
