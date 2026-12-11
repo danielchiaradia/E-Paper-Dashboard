@@ -6,6 +6,7 @@
 #include <ArduinoJson.h>
 #include "epd_driver.h"
 #include "esp_adc_cal.h"
+#include "esp_wifi.h"
 #include "Logger.h"
 #include "Secrets.h"
 #include "Defines.h"
@@ -30,8 +31,11 @@
 #define BATT_ABSENT_VOLTAGE 2.5f
 
 // The EPD driver's timings assume 240 MHz; WiFi runs fine at 80 MHz and uses less power.
-// Measured: connecting at 240 MHz is not faster, so 80 MHz saves power for free.
-#define CPU_MHZ_NETWORK 80
+// Core 2.x: the driver re-derives the WPA key on every wake (CPU-bound): 240 MHz connects in
+// ~1.45 s vs ~4.2 s at 80 MHz, so the higher clock costs less energy overall.
+#ifndef CPU_MHZ_NETWORK
+#define CPU_MHZ_NETWORK 240
+#endif
 #define CPU_MHZ_DISPLAY 240
 
 struct PageDef
@@ -55,6 +59,20 @@ RTC_DATA_ATTR uint8_t failCount = 0;
 RTC_DATA_ATTR bool lowBatteryShown = false;
 // Set when the button was pressed while awake; the next wake then counts as a button wake.
 RTC_DATA_ATTR bool pendingPageAdvance = false;
+
+// True if the WiFi driver's stored config already targets our AP (same SSID, password,
+// channel and BSSID). WiFi.begin() in Arduino core 2.x always rewrites the config, which
+// discards the driver's cached WPA key and costs ~2.5 s of key derivation at 80 MHz.
+bool storedWifiConfigMatches()
+{
+    wifi_config_t conf;
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK)
+        return false;
+    return strncmp((const char *)conf.sta.ssid, WIFI_SSID, sizeof(conf.sta.ssid)) == 0 &&
+           strncmp((const char *)conf.sta.password, WIFI_PASSWD, sizeof(conf.sta.password)) == 0 &&
+           conf.sta.bssid_set && memcmp(conf.sta.bssid, bssid, sizeof(bssid)) == 0 &&
+           conf.sta.channel == channel;
+}
 
 // The button only wakes the device from deep sleep. Presses during the awake phase
 // (WiFi, fetch, panel refresh: several seconds) are caught by this interrupt instead.
@@ -164,6 +182,12 @@ bool connectToWifi()
     {
         WiFi.begin(WIFI_SSID, WIFI_PASSWD);
     }
+    else if (storedWifiConfigMatches())
+    {
+        // Same config as last time: connect directly so the driver keeps its cached WPA key.
+        Logger.log("Connect with stored config, channel %i", channel);
+        esp_wifi_connect();
+    }
     else
     {
         // Reusing channel and BSSID from the last wake skips the scan.
@@ -171,8 +195,6 @@ bool connectToWifi()
         WiFi.begin(WIFI_SSID, WIFI_PASSWD, channel, bssid);
     }
 
-    // Measured: ~2.1 s from begin() to connected (router side, independent of CPU speed),
-    // ~4.7 s on the first wakes after a reset while channel/BSSID are not cached yet.
     if (WiFi.waitForConnectResult() != WL_CONNECTED)
     {
         Logger.log("Could not connect to WiFi. Channel changed?");
