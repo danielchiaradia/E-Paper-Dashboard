@@ -37,7 +37,7 @@ public:
 
 private:
 	String bufferString;
-	bool enabled = true;
+	bool enabled = false;
 
 	void print(const char *format, va_list args, String& dst) {
 		for (; *format != 0; ++format) {
@@ -84,6 +84,6 @@ private:
 	}
 };
 
-Log Logger = Log(true);
+Log Logger = Log(false);
 
 #endif /* LOGGER_H_ */

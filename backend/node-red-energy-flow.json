@@ -1,0 +1,129 @@
+[
+  {
+    "id": "5d1e0c7a9b3f2e41",
+    "type": "http in",
+    "z": "cb93f7965aa8fd48",
+    "name": "Energy page",
+    "url": "/dashboard/energy",
+    "method": "get",
+    "upload": false,
+    "swaggerDoc": "",
+    "x": 150,
+    "y": 640,
+    "wires": [
+      [
+        "a7c24e9f13b5d860"
+      ]
+    ]
+  },
+  {
+    "id": "a7c24e9f13b5d860",
+    "type": "ha-get-entities",
+    "z": "cb93f7965aa8fd48",
+    "name": "Get Energy Sensors",
+    "server": "e058a01c.45325",
+    "version": 1,
+    "rules": [
+      {
+        "condition": "state_object",
+        "property": "entity_id",
+        "logic": "includes",
+        "value": "sensor.haos_sbfspot_sma_ac_power,sensor.shelly_netz_3em_leistung,sensor.ef_60400_battery_power,sensor.ef_60400_battery_level",
+        "valueType": "str"
+      }
+    ],
+    "outputType": "array",
+    "outputEmptyResults": true,
+    "outputLocationType": "msg",
+    "outputLocation": "states",
+    "outputResultsCount": 1,
+    "x": 370,
+    "y": 640,
+    "wires": [
+      [
+        "3f8b6d2c0e9a7154"
+      ]
+    ]
+  },
+  {
+    "id": "3f8b6d2c0e9a7154",
+    "type": "function",
+    "z": "cb93f7965aa8fd48",
+    "name": "Prepare Statistics Request",
+    "func": "// ===== CONFIG: taken from the HA energy dashboard settings =====\n// Live power sensors. List the same entities in the \"Get Energy Sensors\" node.\n// Values in W or kW (read from unit_of_measurement).\nconst CONFIG = {\n    power: {\n        solar: \"sensor.haos_sbfspot_sma_ac_power\",          // SMA inverter\n        grid: \"sensor.shelly_netz_3em_leistung\",            // Shelly 3EM, positive = import\n        battery: \"sensor.ef_60400_battery_power\",      // EcoFlow AC Pro, positive = charging\n        battery_soc: \"sensor.ef_60400_battery_level\", // %\n        consumption: \"\"                              // optional; computed when empty\n    },\n    // Flip a sign if your inverter reports the opposite direction.\n    invert: { grid: false, battery: false },\n    // Statistic IDs used by the HA energy dashboard (usually the energy sensors' entity IDs,\n    // see Settings > Dashboards > Energy). Leave a value empty if you do not have it.\n    stats: {\n        solar: \"sensor.haos_sbfspot_sma_energy_lifetime\",\n        grid_import: \"sensor.power_import_total\",\n        grid_export: \"sensor.power_export_total\",\n        battery_in: \"sensor.ac_pro_battery_charge\",\n        battery_out: \"sensor.ac_pro_battery_discharge\"\n    },\n    timeZone: \"Europe/Berlin\"\n};\n// =======================================================\n\nmsg.cfg = CONFIG;\n\n// 5-minute statistics keep today's totals current (hourly ones lag up to an hour).\n// The last 24 h are requested; \"Build Energy Payload\" keeps only today's entries.\nmsg.payload = {\n    type: \"recorder/statistics_during_period\",\n    start_time: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),\n    statistic_ids: Object.values(CONFIG.stats).filter(Boolean),\n    period: \"5minute\",\n    types: [\"change\"],\n    units: { energy: \"kWh\" }\n};\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 610,
+    "y": 640,
+    "wires": [
+      [
+        "c1e5a9037d2b84f6"
+      ]
+    ]
+  },
+  {
+    "id": "c1e5a9037d2b84f6",
+    "type": "ha-api",
+    "z": "cb93f7965aa8fd48",
+    "name": "Get Energy Statistics",
+    "server": "e058a01c.45325",
+    "version": 1,
+    "debugenabled": false,
+    "protocol": "websocket",
+    "method": "get",
+    "path": "",
+    "data": "payload",
+    "dataType": "jsonata",
+    "responseType": "json",
+    "outputProperties": [
+      {
+        "property": "payload",
+        "propertyType": "msg",
+        "value": "",
+        "valueType": "results"
+      }
+    ],
+    "x": 380,
+    "y": 700,
+    "wires": [
+      [
+        "8e2d4b6f1a3c5097"
+      ]
+    ]
+  },
+  {
+    "id": "8e2d4b6f1a3c5097",
+    "type": "function",
+    "z": "cb93f7965aa8fd48",
+    "name": "Build Energy Payload",
+    "func": "// Seconds the dashboard should sleep: every 10 min during the day,\n// at night (23:00-06:00) until 06:00. Same helper in \"Set Payload\" and \"Build Energy Payload\".\nfunction dashboardSleepSecs(timeZone) {\n    const DAY_SECS = 600, NIGHT_START = 23, NIGHT_END = 6;\n    const p = Object.fromEntries(new Intl.DateTimeFormat(\"en-GB\", {\n        timeZone, hour: \"2-digit\", minute: \"2-digit\", second: \"2-digit\", hourCycle: \"h23\"\n    }).formatToParts(new Date()).map(x => [x.type, x.value]));\n    const h = Number(p.hour);\n    if (h >= NIGHT_START || h < NIGHT_END) {\n        const nowSecs = h * 3600 + Number(p.minute) * 60 + Number(p.second);\n        return (NIGHT_END * 3600 - nowSecs + 86400) % 86400;\n    }\n    return DAY_SECS;\n}\n\nconst cfg = msg.cfg;\nconst tz = cfg.timeZone;\n\n// Date parts in the configured time zone (independent of the Node-RED host's TZ).\nfunction localParts(date) {\n    const p = Object.fromEntries(new Intl.DateTimeFormat(\"en-GB\", {\n        timeZone: tz, year: \"numeric\", month: \"2-digit\", day: \"2-digit\",\n        hour: \"2-digit\", hourCycle: \"h23\"\n    }).formatToParts(date).map(x => [x.type, x.value]));\n    return { day: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour) };\n}\n\n// ----- Live values (W) -----\nconst states = Object.fromEntries(\n    (Array.isArray(msg.states) ? msg.states : []).map(e => [e.entity_id, e])\n);\n\nfunction watts(id, invert) {\n    const e = id && states[id];\n    if (!e) return null;\n    const v = parseFloat(e.state);\n    if (isNaN(v)) return null;\n    const unit = (e.attributes && e.attributes.unit_of_measurement) || \"W\";\n    const w = unit === \"kW\" ? v * 1000 : v;\n    return Math.round(invert ? -w : w);\n}\n\nconst solar = watts(cfg.power.solar, false);\nconst grid = watts(cfg.power.grid, cfg.invert.grid);\nconst battery = watts(cfg.power.battery, cfg.invert.battery);\nconst socState = cfg.power.battery_soc && states[cfg.power.battery_soc];\nconst soc = socState && !isNaN(parseFloat(socState.state)) ? Math.round(parseFloat(socState.state)) : null;\n\nlet consumption = watts(cfg.power.consumption, false);\nif (consumption === null && (solar !== null || grid !== null)) {\n    consumption = Math.max(0, (solar || 0) + (grid || 0) - (battery || 0));\n}\n\n// ----- Today's statistics (kWh) -----\nconst now = new Date();\nconst { day: today, hour: currentHour } = localParts(now);\nconst keys = [\"solar\", \"grid_import\", \"grid_export\", \"battery_in\", \"battery_out\"];\nconst empty = () => Object.fromEntries(keys.map(k => [k, 0]));\nconst hours = Array.from({ length: currentHour + 1 }, empty);\nconst totals = empty();\nconst stats = msg.payload || {};\n\nfor (const key of keys) {\n    const id = cfg.stats[key];\n    for (const row of (id && stats[id]) || []) {\n        const lp = localParts(new Date(row.start)); // ms timestamp or ISO string\n        if (lp.day !== today || lp.hour > currentHour) continue;\n        const change = Math.max(0, Number(row.change) || 0);\n        hours[lp.hour][key] += change;\n        totals[key] += change;\n    }\n}\n\nconst used = h => Math.max(0, h.solar + h.grid_import - h.grid_export + h.battery_out - h.battery_in);\nconst round = (x, d) => Math.round(x * 10 ** d) / 10 ** d;\nconst totalConsumption = used(totals);\n\nconst date = new Date();\nconst dateString = date.toLocaleDateString(\"de-DE\", {\n    weekday: \"narrow\", year: \"numeric\", month: \"2-digit\", day: \"2-digit\"\n});\n\nmsg.payload = {\n    updated: dateString.slice(3) + \" \" + date.toLocaleTimeString(\"de-DE\"),\n    sleep: dashboardSleepSecs(tz),\n    now: { solar, consumption, grid, battery, battery_soc: soc },\n    today: {\n        solar: round(totals.solar, 1),\n        consumption: round(totalConsumption, 1),\n        grid_import: round(totals.grid_import, 1),\n        grid_export: round(totals.grid_export, 1),\n        autarky: totalConsumption > 0\n            ? Math.round(100 * Math.min(1, Math.max(0, 1 - totals.grid_import / totalConsumption)))\n            : null\n    },\n    hourly: hours.map(h => ({ solar: round(h.solar, 2), consumption: round(used(h), 2) }))\n};\ndelete msg.cfg;\ndelete msg.states;\nreturn msg;\n",
+    "outputs": 1,
+    "timeout": "",
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 610,
+    "y": 700,
+    "wires": [
+      [
+        "64b0f2d8e7a1c39b"
+      ]
+    ]
+  },
+  {
+    "id": "64b0f2d8e7a1c39b",
+    "type": "http response",
+    "z": "cb93f7965aa8fd48",
+    "name": "",
+    "statusCode": "200",
+    "headers": {},
+    "x": 810,
+    "y": 700,
+    "wires": []
+  }
+]
