@@ -197,9 +197,9 @@ void drawStatusBar(const char *updated, float batteryVoltage, const char *title,
 // Partial update shown right after a button press while WiFi connects in the background:
 // a black pill with white "> <page title>" in the status bar, between the page dots and the
 // battery. It is drawn as a few 1-bit frames (epd_draw_frame_1bit), which only darken pixels
-// and cost ~10 ms each, instead of the 15 grayscale frames of epd_draw_image(). The area must
+// (whole indicator: ~370 ms measured), instead of the 15 grayscale frames of epd_draw_image(). The area must
 // span the full panel height: the library's 1-bit path never resets its row-skip state, so
-// skipped rows after the area replay stale row data (the whole screen turned black). Rows
+// rows skipped after the area may be clocked with stale row data (from reading the code). Rows
 // outside the pill are all-zero (no-op) instead. The pill sits where both pages leave the status bar empty; the old page
 // stays visible until the full redraw replaces everything.
 void drawLoadingIndicator(const char *targetTitle)

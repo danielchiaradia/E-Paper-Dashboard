@@ -50,7 +50,7 @@ There are no tests or linters (`test/` holds only the PlatformIO placeholder REA
    - Core 2.x re-derives the WPA key (PMK) on every wake, which is CPU-bound: about 1.45 s at 240 MHz vs about 4 s at 80 MHz.
    - Setting a precomputed hex PSK is rejected on core 2.x.
 
-   A typical button wake: boot 0.49 s, WiFi about 1.5 s, fetch 0.1–0.6 s, draw 1.6 s; about 3.8 s awake in total.
+   A typical button wake: boot 0.49 s, WiFi about 1.5 s, fetch 0.1–0.6 s, draw 1.6 s; 3.8–4.5 s awake in total.
 7. Sleep for the response's `sleep` seconds (clamped to 60 s–12 h; 600 s if missing), with ext1 wake on GPIO35. The firmware first waits for the button to be released, because a held button would wake it again immediately.
 
 A button press while awake is caught by a GPIO interrupt (`pressedWhileAwake`). The device then sleeps 1 s, and the next wake counts as a button wake (`pendingPageAdvance`).
@@ -60,11 +60,27 @@ On a WiFi, HTTP or JSON failure, the error screen is drawn only on the first fai
 `flushFrame()` clears the panel once (`epd_clear_area_cycles(..., 1, 50)`) and then draws `DRAW_PASSES` grayscale passes (default 1, about 1.6 s; 2 gives more contrast and takes about 1.2 s longer).
 
 Quirks of the pinned library's 1-bit path (`epd_draw_frame_1bit`), which `drawLoadingIndicator()` works around:
-- Its row-skip state is never reset, so rows skipped *after* the area replay stale data, which turned the whole screen black. The indicator therefore uses a full-height area with all-zero (no-op) rows outside the pill.
+- It never resets the row-skip state, so rows skipped *after* the area may be clocked with stale data (from reading the code, not observed). The indicator therefore uses a full-height area with all-zero (no-op) rows outside the pill.
 - It swaps each pair of 8-pixel bytes on output, which the 4-bit path no longer does. The indicator pre-swaps with `byte ^ 1`, so the pill's x and width must be multiples of 16.
 - Bit set = darken, and the LSB is the leftmost pixel. The `mode` argument is ignored.
 
+Don't use `epd_draw_image()` for the indicator: it always runs 15 grayscale frames, which took 1.65 s even for the small pill.
+
+Open issue: the user once reported the entire screen being "sometimes black" (2026-12-11), while the `epd_draw_image()` version of the indicator was in use or had just been replaced. The cause was never found. It wasn't reported again after the switch to 1-bit frames, but that was only tested with a few presses.
+
 Drawing uses the LilyGo-EPD47 `epd_driver.h` API (`writeln`, `get_text_bounds`, `epd_fill_rect`, `epd_copy_to_framebuffer`, …). Colors are 0–255 gray, quantized to 4 bits; `0` is black and `0xFF` is white. `Logger` (`include/Logger.h`) is **disabled by default**; call `Logger.setEnable(true)` to see serial logs. It has its own small formatter (`%s %d %i %c %f %l %t %T`). Most of `include/Defines.h` is left over from another project and unused.
+
+### WiFi connect time: what was already tried
+
+Further tuning was stopped deliberately; about 2 s plus the loading indicator is accepted.
+- **Core 1.0.6:** about 2.1 s is spent inside the driver before it switches channel. CPU speed, channel/BSSID hints, the autoconnect setting and a deauth delay made no difference. The first wakes after a reset take about 2.4 s longer, because a config change forces a new PMK. The driver doesn't connect without `begin()`.
+- **Core 2.x:** `setAutoConnect()` is a stub, and `WiFi.begin()` always rewrites the driver config. Calling `esp_wifi_connect()` directly still re-derives the PMK on every wake, so only the 240 MHz clock helped.
+- ESP8266 tricks (about 300 ms with a cached channel/BSSID) don't carry over.
+
+### Hardware notes
+
+- User buttons are on GPIO34, GPIO35 (top, the only one used) and GPIO39, each with an external 100k pull-up and 100 nF capacitor. S5 is reset, which clears the RTC state.
+- To log serial without resetting the board, open the port with DTR and RTS off. Uploading fails while a logger holds the port.
 
 ## Backend (Node-RED)
 
